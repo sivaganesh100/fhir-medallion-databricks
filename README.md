@@ -1,236 +1,233 @@
-# FHIR API Data Ingestion & Analytics — Medallion Lakehouse on Databricks
+# FHIR API Data Ingestion & Analytics (Medallion Lakehouse on Databricks)
 
-Incremental ingestion of four FHIR R4 resources (**Patient, Encounter, Observation, Condition**) from the public HAPI FHIR server (`https://hapi.fhir.org/baseR4`) into a **Raw → Bronze → Silver → Gold** lakehouse with metadata columns, API call logging, SCD Type 2 history and an orchestrated pipeline.
+This project pulls four FHIR R4 resources (Patient, Encounter, Observation, Condition) from the public HAPI FHIR test server (`https://hapi.fhir.org/baseR4`) and organises them into Raw, Bronze, Silver and Gold layers. Every row keeps metadata about the API call that produced it, changed records keep their history (SCD Type 2), and a Databricks Job runs the loading steps in the required order.
 
-> **Platform:** Databricks (Unity Catalog, serverless compute) instead of Microsoft Fabric. See [Fabric → Databricks substitutions](#fabric--databricks-substitutions) and [Limitations](#limitations--disclosures).
+I used **Databricks** instead of Microsoft Fabric. The assignment allows Databricks free tier, and Fabric was not available to me. The Fabric-to-Databricks mapping is at the end of this file.
 
 ---
 
-## Architecture
+## 1. Architecture
 
-```mermaid
-flowchart LR
-    API["HAPI FHIR R4 API"] -->|"incremental _lastUpdated day windows + pagination"| EX["Extractor: extract/fhir_extract_colab.py"]
-    EX -->|"raw JSON pages + call manifest (zip)"| RAW[("RAW: UC Volume fhir_raw.api_responses")]
-    RAW -->|"02_land_raw"| LOG[("fhir_meta.api_call_log")]
-    RAW -->|"03_bronze_load (per resource)"| BR[("BRONZE: Delta tables")]
-    LOG -->|"metadata join"| BR
-    BR -->|"05_silver_build (per resource, SCD2)"| SI[("SILVER: history tables + current views")]
-    SI -->|"07_gold_views"| GO[("GOLD: reporting views")]
-    JOB["Databricks Job: fhir_medallion_pipeline"] -.orchestrates.-> RAW
-    JOB -.-> BR
-    JOB -.-> SI
-    JOB -.-> GO
-```
+![Architecture](architecture.png)
 
-**Storage (Unity Catalog, catalog `workspace`):**
+Data flows left to right:
 
-| Layer | Object | Contents |
+1. **Extraction** (`extract/fhir_extract_colab.py`) calls the API one day at a time using `_lastUpdated`, follows the `next` link on every page, retries on errors, and saves every response exactly as received, plus a log of every call.
+2. **Raw** is a Unity Catalog Volume holding those JSON files, in one folder per resource and per load date.
+3. **Bronze** turns each file into Delta tables, one row per FHIR record, with the original JSON kept as text.
+4. **Silver** flattens the JSON into columns, removes duplicates and keeps a full SCD Type 2 history.
+5. **Gold** is a set of views for reporting.
+
+Everything is in the Unity Catalog catalog `workspace`:
+
+| Layer | Where | What is in it |
 |---|---|---|
-| Raw | Volume `workspace.fhir_raw.api_responses` | API responses saved byte-for-byte as received |
-| Bronze | `workspace.fhir_bronze.{patient, encounter, observation, condition}` | One row per FHIR resource, original JSON + metadata (Delta) |
-| Silver | `workspace.fhir_silver.{resource}_history` | Flattened, cleaned, SCD Type 2 history (Delta) |
-| Silver | `workspace.fhir_silver.{resource}` (views) | Current version only, one row per resource id |
-| Gold | `workspace.fhir_gold.*` (views) | Star-schema views + summary views for reporting |
-| Metadata | `workspace.fhir_meta.api_call_log` | One row per API call (page) |
-| Metadata | `workspace.fhir_meta.pipeline_run_log` | One row per pipeline step |
-| Metadata | `workspace.fhir_meta.scd2_watermark` | Last Bronze load processed into Silver, per resource |
+| Raw | Volume `fhir_raw.api_responses` | API responses as received |
+| Bronze | `fhir_bronze.patient`, `encounter`, `observation`, `condition` | Original JSON plus metadata (Delta) |
+| Silver | `fhir_silver.<resource>_history` and `fhir_silver.<resource>` | All versions, and a view with the current version only |
+| Gold | `fhir_gold.*` | Reporting views |
+| Metadata | `fhir_meta.api_call_log`, `pipeline_run_log`, `scd2_watermark` | Audit of API calls, pipeline steps and Silver progress |
 
 ---
 
-## Repository structure
+## 2. Repository structure
 
 ```
 README.md
+architecture.png, pipeline.png, data_model.png
 extract/
-  fhir_extract_colab.py        # API extraction: incremental windows, pagination, retries, call manifest
+  fhir_extract_colab.py      API extraction (pagination, day windows, retries, call manifest)
 notebooks/
-  00_config.py                 # ALL settings (catalog, schemas, API base URL, resources, page size) + helpers
-  01_setup.py                  # creates schemas, Raw volume, log tables (idempotent)
-  02_land_raw.py               # unzips extracted pages into the Raw volume, loads api_call_log
-  03_bronze_load.py            # parameterised: JSON -> Bronze Delta, one resource per run
-  04_run_bronze_all.py         # manual helper: runs 03 for all resources in order
-  05_silver_build.py           # parameterised: flatten, clean, dedupe, SCD Type 2
-  06_run_silver_all.py         # manual helper: runs 05 for all resources
-  07_gold_views.py             # creates Gold views
-  08_scd2_test.py              # SCD2 verification test (simulated change, clearly labelled)
-  09_create_job.py             # creates the Databricks Job via the Databricks SDK (pipeline as code)
+  00_config.py               every setting and two helper functions (nothing hardcoded elsewhere)
+  01_setup.py                creates schemas, the Raw volume and the log tables
+  02_land_raw.py             unzips the extract into the Raw volume, loads api_call_log
+  03_bronze_load.py          JSON to Bronze Delta, one resource per run
+  04_run_bronze_all.py       helper for manual runs of notebook 03
+  05_silver_build.py         flatten, clean, deduplicate, SCD Type 2
+  06_run_silver_all.py       helper for manual runs of notebook 05
+  07_gold_views.py           creates the Gold views
+  08_scd2_test.py            SCD2 check using one clearly labelled simulated change
+  09_create_job.py           creates the Databricks Job with the Databricks SDK
 pipeline/
-  job_definition.json          # exported definition of the Databricks Job
-screenshots/                   # evidence of each requirement (see checklist)
+  job_definition.json        exported definition of the Job
+screenshots/                 evidence for each requirement
 ```
 
 ---
 
-## Layer details
+## 3. How the layers work
 
-### Raw layer — API responses as received, bucketed by date
-Path pattern inside the volume:
+### Raw
+Folder pattern inside the volume:
 
 ```
 /Volumes/workspace/fhir_raw/api_responses/
-  <Resource>/load_date=<YYYY-MM-DD>/run_id=<extraction run id>/page_0001.json
-  _manifest/api_call_log_<run_id>.jsonl      # one line per API call
-  _archive/<timestamp>_fhir_raw_export.zip   # processed extract archives
+  <Resource>/load_date=<YYYY-MM-DD>/run_id=<extraction run>/page_0001.json
+  _manifest/api_call_log_<run>.jsonl
+  _archive/<timestamp>_fhir_raw_export.zip
 ```
 
-- **Incremental:** each resource is requested per daily window: `_lastUpdated=ge<day>&_lastUpdated=lt<day+1>&_sort=_lastUpdated&_count=100&_format=json`.
-- **Pagination:** the extractor follows each Bundle's `link[relation="next"]` until no next page (capped at `MAX_PAGES_PER_WINDOW`).
-- **Resilience:** retries with exponential backoff on timeouts / HTTP 429 / 5xx.
-- Files are written with the exact response text (no reformatting).
+Each resource is requested one day at a time with `_lastUpdated=ge<day>&_lastUpdated=lt<next day>`, 100 records per page, up to 5 pages. The extractor follows the `next` link on every page. Files are written exactly as the server returned them.
 
-### Bronze layer — `03_bronze_load` (Spark, not Dataflow)
-Each Bundle page is read as a whole file, split into one row per `entry.resource`, and appended to a Delta table. Columns:
+### Bronze (`03_bronze_load`)
+Each page is read as one whole file, split into one row per record, and appended to a Delta table. Besides the original JSON, every row gets:
 
 | Column | Meaning |
 |---|---|
-| `resource_type`, `resource_id`, `version_id`, `source_last_updated` | From the FHIR resource (`id`, `meta.versionId`, `meta.lastUpdated`) |
-| `resource_json` | The resource exactly as returned (JSON text) |
-| `record_hash` | SHA-256 of `resource_json`, used for change detection |
-| `load_date`, `source_run_id`, `page_number`, `raw_file_path`, `bundle_id`, `full_url` | Lineage back to the Raw file |
-| **`extraction_timestamp`** | When the API was called (from the call log) |
-| **`api_url_or_params`** | Exact URL + query parameters of the call |
-| `raw_saved_at` | When the Raw file was saved |
-| `bronze_loaded_at`, `pipeline_run_id` | When / by which pipeline run the row was loaded |
+| `extraction_timestamp` | when the API was called |
+| `api_url_or_params` | the exact URL, including query parameters |
+| `raw_saved_at` | when the file was saved in Raw |
+| `raw_file_path`, `load_date`, `page_number`, `source_run_id` | which Raw file the row came from |
+| `record_hash` | SHA-256 of the JSON, used to detect changes |
+| `bronze_loaded_at`, `pipeline_run_id` | when and in which pipeline run it was loaded |
 
-Incremental: Raw files already present in Bronze (by `raw_file_path`) are skipped, so re-runs add 0 rows.
+Files already loaded are skipped, so running Bronze twice adds 0 rows.
 
-### Silver layer — `05_silver_build` (Spark; replaces Dataflow Gen2)
-- **Cleaning:** rows without `resource_id` are dropped; FHIR JSON is flattened into typed columns with `try_cast` (bad values become NULL instead of failing). Column mappings are configuration (`FLATTEN` dict), one entry per resource.
-- **Deduplication:** within each daily load, only the latest copy of a resource id is kept (`row_number()` by `source_last_updated`, `extraction_timestamp`).
-- **SCD Type 2:** daily loads are processed in date order. A record is *new* if no current row exists, *changed* if its `record_hash` differs from the current row. Changed records: the current row is expired (`is_current = false`, `valid_to = new valid_from`) and the new version is inserted with `is_current = true`, `valid_to = NULL`. `valid_from` = FHIR `meta.lastUpdated` (fallback: extraction time).
-- **Incremental:** a watermark (`fhir_meta.scd2_watermark`) stores the last `bronze_loaded_at` processed per resource.
-- `fhir_silver.<resource>` views expose the current version only (one row per id).
+### Silver (`05_silver_build`)
+- **Cleaning:** rows without an id are dropped. Fields are pulled out of the JSON with `get_json_object` and cast with `try_cast`, so a bad value becomes NULL instead of stopping the job.
+- **Deduplication:** within one daily load, only the latest copy of a record is kept.
+- **SCD Type 2:** daily loads are processed in date order. A record is new if it has no current row, and changed if its `record_hash` differs from the current row. For a changed record, the old row gets `is_current = false` and a `valid_to`, and the new version is inserted as current.
+- **Progress tracking:** `scd2_watermark` remembers the last Bronze load already processed per resource.
+- `fhir_silver.<resource>` is a view over the history table showing only current rows.
 
-Flattened columns:
+#### How a Bronze row becomes a Silver row
+| Bronze | Silver |
+|---|---|
+| `resource_id` | key of the record, one current row per id |
+| `record_hash` | compared with the current row to decide "changed" |
+| `source_last_updated` or `extraction_timestamp` | becomes `valid_from` |
+| `resource_json` | split into typed columns (listed below) |
+| `extraction_timestamp`, `api_url_or_params` | carried over unchanged |
 
-| Resource | Columns |
+| Resource | Silver columns taken from the JSON |
 |---|---|
 | Patient | gender, birth_date, family_name, given_name, is_active, is_deceased, city, state, country |
 | Encounter | status, class_code, encounter_type, patient_id, period_start, period_end, reason |
 | Observation | status, category, obs_code, obs_name, patient_id, encounter_id, effective_at, value_numeric, value_unit, value_text |
 | Condition | clinical_status, verification_status, condition_code, condition_name, patient_id, encounter_id, onset_at, recorded_at |
 
-### Gold layer — `07_gold_views`
+History tables also have `valid_from`, `valid_to`, `is_current`, `silver_loaded_at` and `pipeline_run_id`.
 
-| View | Grain / purpose |
+### Gold (`07_gold_views`)
+| View | What it shows |
 |---|---|
-| `dim_patient` | One row per patient; full name, age_years, age_group, location |
-| `fact_encounter` | One row per encounter; duration_hours, encounter_date, patient gender/age_group |
-| `fact_observation` | One row per observation; numeric/text value, unit, patient attributes |
-| `fact_condition` | One row per condition; status, code/name, onset, patient attributes |
-| `vw_patient_demographics` | Patients by gender × age group |
-| `vw_encounters_by_status` | Encounters, distinct patients, avg duration by status × class |
-| `vw_top_conditions` | Condition frequency and distinct patients |
-| `vw_observation_stats` | Count / avg / min / max per observation type and unit |
-| `vw_ingestion_audit` | API calls, records received, first call / last save per resource and day |
+| `dim_patient` | one row per patient with name, age, age group and location |
+| `fact_encounter` | one row per encounter with duration and the patient's gender and age group |
+| `fact_observation` | one row per observation with value, unit and patient attributes |
+| `fact_condition` | one row per diagnosis |
+| `vw_patient_demographics` | patients by gender and age group |
+| `vw_encounters_by_status` | encounters, patients and average duration by status and class |
+| `vw_top_conditions` | most frequent conditions |
+| `vw_observation_stats` | count, average, min and max per observation type |
+| `vw_ingestion_audit` | API calls, records received and timestamps per resource and day |
 
-### Table relationships
+### How the Gold tables relate
 
-```mermaid
-erDiagram
-    DIM_PATIENT ||--o{ FACT_ENCOUNTER : "patient_id"
-    DIM_PATIENT ||--o{ FACT_OBSERVATION : "patient_id"
-    DIM_PATIENT ||--o{ FACT_CONDITION : "patient_id"
-    FACT_ENCOUNTER ||--o{ FACT_OBSERVATION : "encounter_id"
-    FACT_ENCOUNTER ||--o{ FACT_CONDITION : "encounter_id"
-```
+![Data model](data_model.png)
 
-Keys come from FHIR references (`subject.reference = Patient/<id>`, `encounter.reference = Encounter/<id>`). Facts use LEFT JOINs to `dim_patient`; the flag `patient_in_dataset` shows whether the referenced patient was part of the extracted windows.
+Keys come from the FHIR references (`subject.reference = Patient/<id>`, `encounter.reference = Encounter/<id>`). The fact views use LEFT JOINs to `dim_patient`, and `patient_in_dataset` shows whether the referenced patient was part of the extracted days.
 
-Lineage of every row: Gold → Silver (`resource_id`, `valid_from`) → Bronze (`raw_file_path`, `record_hash`) → Raw file → `api_call_log` (`api_url_or_params`, `api_called_at`, `saved_at`).
+Every row can be traced back: Gold, then Silver (`resource_id`, `valid_from`), then Bronze (`raw_file_path`, `record_hash`), then the Raw file, then `api_call_log` (`api_url_or_params`, `api_called_at`, `saved_at`).
 
 ---
 
-## Orchestration — Databricks Job `fhir_medallion_pipeline`
+## 4. Pipeline
 
-Created by `09_create_job` (definition exported to `pipeline/job_definition.json`). Ten notebook tasks, each depending on the previous one:
+![Pipeline](pipeline.png)
 
-```
-land_raw → bronze_Patient → bronze_Encounter → bronze_Observation → bronze_Condition
-         → silver_Patient → silver_Encounter → silver_Observation → silver_Condition → gold_views
-```
+The Databricks Job `fhir_medallion_pipeline` is created by `09_create_job` and exported to `pipeline/job_definition.json`. It has ten tasks, each waiting for the one before it: land the raw files, load Bronze for Patient, Encounter, Observation and Condition in that order, build Silver in the same order, then create the Gold views.
 
-- Order Patient → Encounter → Observation → Condition comes from `RESOURCES` in `00_config` (not hardcoded in tasks).
-- Each task receives `pipeline_run_id = {{job.run_id}}`, so `fhir_meta.pipeline_run_log` ties every step to the Job run.
-- Metadata logging: API calls → `api_call_log`; every Bronze/Silver/Gold step → `pipeline_run_log`.
-- All steps are idempotent: re-running loads only new data.
+- The order comes from `RESOURCES` in `00_config`, not from the tasks themselves.
+- Every task receives the Job's run id as `pipeline_run_id`, so `pipeline_run_log` shows which run did what.
+- Every step is safe to re-run, because it only processes files and records it has not seen.
+
+**What the Job does not do:** the API calls themselves are not part of the Job (see Limitations, point 1). The Job starts from the files that the extraction step has delivered.
 
 ---
 
-## How to run
+## 5. How to run
 
-1. Run `01_setup` once (creates schemas, volume, log tables).
-2. Run `extract/fhir_extract_colab.py` (settings at the top: `DAYS_BACK`, `PAGE_SIZE`, `MAX_PAGES_PER_WINDOW`); it produces `fhir_raw_export.zip`.
+1. Run `01_setup` once.
+2. Run `extract/fhir_extract_colab.py` (settings at the top: `DAYS_BACK`, `PAGE_SIZE`, `MAX_PAGES_PER_WINDOW`). It creates `fhir_raw_export.zip`.
 3. Upload the zip to the volume `workspace.fhir_raw.api_responses`.
-4. Run the Job `fhir_medallion_pipeline` (or create it first with `09_create_job`).
-5. Optional: `08_scd2_test` demonstrates SCD Type 2 (run once).
-
-All names and settings live in `00_config`.
+4. Run the Job `fhir_medallion_pipeline` (create it first with `09_create_job` if needed).
+5. Optional: run `08_scd2_test` once to see SCD Type 2 on a simulated change.
 
 ---
 
-## Results of the submitted run
+## 6. Results of my run
 
-Extraction windows: **2026-12-03** and **2026-12-04** (UTC), page size 100, max 5 pages per resource per day.
+First load: the days 2026-12-03 and 2026-12-04, 100 records per page, at most 5 pages per resource and day.
 
 | Resource | API pages | Records received | Bronze rows | Silver current rows |
 |---|---|---|---|---|
-| Patient | 10 | 1,000 | 1,000 (+1 simulated SCD2 test row) | 1,000 |
-| Encounter | 7 | 656 | 656 | 582 (duplicates removed) |
+| Patient | 10 | 1,000 | 1,000 | 1,000 |
+| Encounter | 7 | 656 | 656 | 582 |
 | Observation | 10 | 988 | 988 | 988 |
 | Condition | 7 | 645 | 645 | 645 |
 
-- Re-running Bronze and Silver loads 0 new rows (incremental, idempotent).
-- SCD2 test: Patient `933794` family name `Thompson` → `Thompson-Updated` produced 2 history rows (old row expired with `valid_to` set, new row current). History 1,001 rows, current 1,000.
-- Job run: all 10 tasks succeeded (2 min 32 s).
+- Running the Bronze and Silver loads a second time added 0 rows, which shows the loads are incremental.
+- The Job ran all 10 tasks successfully in 2 minutes 32 seconds.
+- **Bug I hit and fixed:** my first Bronze load wrote 0 rows because Spark read each JSON file line by line instead of as one document. Reading the files as whole files (`binaryFile`) fixed it.
+- **TODO (fill in from the Encounter check, then delete the other option):** Encounter has fewer Silver rows (582) than received records (656). Either the same encounters came back more than once and Silver kept one copy of each, or the same encounter appeared on both days unchanged, so SCD2 added no new version.
+
+**SCD Type 2 check.** No real record changed between the two days, so I tested the logic with one simulated change in `08_scd2_test`: Patient `933794` changed family name from `Thompson` to `Thompson-Updated`. The history table then held both versions, the old one with `valid_to` set and `is_current = false`, the new one current. The simulated row is labelled (`raw_file_path = 'SIMULATED/scd2_test'`, `pipeline_run_id = 'scd2_test'`).
+
+**TODO (fill in after the second daily load, or delete this block):** second daily load for `<date>`: `<rows loaded per resource>`, real expired versions found: `<number>`.
 
 ---
 
-## Requirements checklist
+## 7. Requirements checklist
 
-| PDF requirement | Where it is met | Evidence |
-|---|---|---|
-| Databricks (Fabric alternative) | Whole project | screenshots |
-| Source control (Git) | This repository | repo link |
-| Patient, Encounter, Observation, Condition | `RESOURCES` in `00_config` | Bronze/Silver/Gold tables |
-| Incremental fetch for 2–3 days with pagination | `extract/fhir_extract_colab.py` (`_lastUpdated` windows, `next` links) | `api_call_log`, `vw_ingestion_audit` |
-| Store JSON response as-is | Raw volume, `page_NNNN.json` | Raw folder screenshot |
-| Convert JSON to Delta | `03_bronze_load` | Bronze tables |
-| Bronze layer | `fhir_bronze.*` | Bronze counts screenshot |
-| `extraction_timestamp`, `api_url_or_params` | Bronze columns (and carried to Silver) | Bronze sample rows |
-| Track when API called / when data saved | `api_call_log.api_called_at`, `saved_at`; `pipeline_run_log` | log tables |
-| Detect daily changes, SCD Type 2 | `05_silver_build`, `*_history` tables | `08_scd2_test` screenshot |
-| Raw layer bucketed by date, folder per API object | `<Resource>/load_date=…/run_id=…/` | Raw folder screenshot |
-| Silver: clean and deduplicate | `05_silver_build` | current_rows = distinct_ids |
-| Gold: reporting views | `07_gold_views` (9 views) | Gold counts screenshot |
-| Dataflow Gen2 not used for JSON→table | JSON→table is Spark (`03_bronze_load`) | code |
-| Pipeline: Patient → Encounter → Observation → Condition; transform, log, load | Job `fhir_medallion_pipeline`, `pipeline/job_definition.json` | Job graph + successful run screenshots |
-| Metadata and versioning on all tables | metadata columns + `valid_from/valid_to/is_current` + run logs | table schemas |
-| Modular, reusable, no hardcoding | `00_config`; parameterised notebooks; config-driven `FLATTEN` and job builder | code |
-| Documentation of pipeline and table relationships | This README | — |
-| Optional: XML format | Not done | — |
-| Optional: Power BI report | Not done (see Limitations) | — |
+| Requirement in the assignment | Where it is met |
+|---|---|
+| Databricks or Fabric | Databricks (free tier is allowed) |
+| Git repository | this repository |
+| Patient, Encounter, Observation, Condition | `RESOURCES` in `00_config`, all layers |
+| 2-3 days incrementally, with pagination | `extract/fhir_extract_colab.py`, `api_call_log`, `vw_ingestion_audit` |
+| JSON stored as received | Raw volume, `page_NNNN.json` |
+| Delta tables in Bronze | `03_bronze_load` |
+| `extraction_timestamp`, `api_url_or_params` | Bronze columns, carried to Silver |
+| Track when the API was called and when data was saved | `api_called_at`, `saved_at` in `api_call_log`; `pipeline_run_log` |
+| SCD Type 2 | `05_silver_build`, `*_history` tables, `08_scd2_test` |
+| Raw bucketed by date, folder per object | `<Resource>/load_date=.../` |
+| Silver: clean and deduplicate | `05_silver_build` |
+| Gold: reporting views | `07_gold_views` |
+| Pipeline in order Patient, Encounter, Observation, Condition, with transformation, metadata logging and loading | Job `fhir_medallion_pipeline` and `pipeline/job_definition.json` |
+| Metadata and versioning on tables | metadata columns, `valid_from`/`valid_to`/`is_current`, run logs |
+| Modular, no hardcoding | `00_config`, parameterised notebooks |
+| Documentation of pipeline and table relationships | this file and the three diagrams |
+| Optional: XML | not done |
+| Optional: Power BI report | not done |
 
 ---
 
-## Fabric → Databricks substitutions
+## 8. Limitations
 
-| Fabric (PDF) | Databricks (this project) | Notes |
+1. **The API extraction does not run inside Databricks.** From my Databricks workspace, `hapi.fhir.org` could not be reached (DNS lookup failed, screenshot `01_connectivity_blocked.png`), because outbound internet is restricted. I ran the extraction script in Google Colab and uploaded its output. Everything after that runs in Databricks. In a workspace with open internet access, the same script could be the first task of the Job.
+2. **The 2-3 days are two daily windows, fetched in one run.** The extractor does not store a "last synced" time between runs. Re-running the same window would fetch the same data again, and the Bronze load would skip the files it already has.
+3. **Page cap.** At most 5 pages of 100 records per resource per day, to stay within free compute limits. Busy days are a sample, not every update.
+4. **SCD Type 2 on real data.** The logic is tested with a simulated change (see section 6), not with a real change in the source.
+5. **Partial referential coverage.** Resources are extracted by update date, so many encounters, observations and conditions refer to patients that were not in the extract (`patient_in_dataset = false`).
+6. **Test data.** The HAPI server holds public test data that changes constantly, so counts differ between runs.
+7. The Job refers to notebooks by workspace path (`/Users/<user>/fhir_assignment/`), so the path must be changed to run it in another workspace.
+
+## 9. What I would change for production
+
+- Run the extraction inside the pipeline on a schedule, with a stored "last successful sync" time, and page until the server says there is nothing more.
+- Add alerts and automatic retries for failed Job tasks.
+- Add data-quality checks, for example that Bronze row counts match `api_call_log`.
+- Replace the JSON-path extraction in Silver with a proper FHIR schema, so that unusual record shapes do not break it.
+- Store Gold as tables instead of views for speed.
+- Use a managed production workspace with proper access control. Real patient data would also need encryption, audit logging and compliance with privacy law.
+
+## 10. Fabric to Databricks mapping
+
+| In the assignment (Fabric) | What I used (Databricks) | Note |
 |---|---|---|
-| Lakehouse *Files* | Unity Catalog Volume | Same role: file storage by path |
-| Lakehouse *Tables* | Unity Catalog managed Delta tables | Equivalent |
-| Spark Notebooks | Databricks notebooks (PySpark/SQL, serverless) | Equivalent |
-| Dataflow Gen2 (Silver) | PySpark in `05_silver_build` | Dataflow Gen2 does not exist in Databricks; the PDF allows Spark for Silver |
-| Warehouse views (Gold) | SQL views in schema `fhir_gold` | Equivalent |
-| Fabric Data Pipeline | Databricks Job (Workflows) | Equivalent task dependencies and parameters |
-
-## Limitations & disclosures
-
-1. **API extraction ran outside Databricks.** The Databricks serverless workspace used here restricts outbound internet to an allowlist; `hapi.fhir.org` failed DNS resolution from notebooks (screenshot `01_connectivity_blocked`). The extraction code (pagination, incremental windows, retries, call log) therefore ran in Google Colab and its output (raw pages + manifest) was uploaded to the Raw volume. All other layers run in Databricks. In a workspace with outbound access, the same extraction code can run as the first notebook task.
-2. **"2–3 days" implemented as a backfill** of two daily `_lastUpdated` windows, each treated as a separate daily load, rather than running on 2–3 consecutive calendar days.
-3. **Page cap:** max 5 pages × 100 records per resource per day to stay within free compute limits, so busy days (e.g. Patient) are a sample, not every update.
-4. **SCD2 on real data:** no record changed between the two extracted days, so the SCD2 behaviour is demonstrated with one clearly labelled simulated change (`raw_file_path = 'SIMULATED/scd2_test'`, `pipeline_run_id = 'scd2_test'`).
-5. **Referential coverage:** because resources are extracted by update date, many encounters/observations/conditions reference patients not in the extract (`patient_in_dataset = false`).
-6. **Public test server data** is synthetic/test data and changes constantly; counts will differ on re-run.
-7. The Job references notebooks by workspace path `/Users/<user>/fhir_assignment/`.
+| Lakehouse Files | Unity Catalog Volume | file storage by path |
+| Lakehouse Tables | Unity Catalog Delta tables | equivalent |
+| Spark notebooks | Databricks notebooks (PySpark and SQL, serverless) | equivalent |
+| Dataflow Gen2 | PySpark in `05_silver_build` | the assignment allows Spark for Silver |
+| Warehouse views | SQL views in `fhir_gold` | equivalent |
+| Fabric Data Pipeline | Databricks Job | same task chaining and parameters |
