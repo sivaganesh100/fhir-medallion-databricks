@@ -169,11 +169,9 @@ First load: the days 2026-12-03 and 2026-12-04, 100 records per page, at most 5 
 - Running the Bronze and Silver loads a second time added 0 rows, which shows the loads are incremental.
 - The Job ran all 10 tasks successfully in 2 minutes 32 seconds.
 - **Bug I hit and fixed:** my first Bronze load wrote 0 rows because Spark read each JSON file line by line instead of as one document. Reading the files as whole files (`binaryFile`) fixed it.
-- **TODO (fill in from the Encounter check, then delete the other option):** Encounter has fewer Silver rows (582) than received records (656). Either the same encounters came back more than once and Silver kept one copy of each, or the same encounter appeared on both days unchanged, so SCD2 added no new version.
+- **Encounter count:** Encounter has fewer Silver rows (582) than received records (656). Silver keeps one current row per record id, so the 74 extra rows were repeats of an id that was already there (the same encounter returned more than once, or on both days). I did not break down which of the two it was.
 
 **SCD Type 2 check.** No real record changed between the two days, so I tested the logic with one simulated change in `08_scd2_test`: Patient `933794` changed family name from `Thompson` to `Thompson-Updated`. The history table then held both versions, the old one with `valid_to` set and `is_current = false`, the new one current. The simulated row is labelled (`raw_file_path = 'SIMULATED/scd2_test'`, `pipeline_run_id = 'scd2_test'`).
-
-**TODO (fill in after the second daily load, or delete this block):** second daily load for `<date>`: `<rows loaded per resource>`, real expired versions found: `<number>`.
 
 ---
 
